@@ -57,6 +57,7 @@ const TERMINAL_TIMEOUT_MS = 5000;
 const MAX_CODE_BYTES = 256 * 1024;
 const MAX_STDIN_BYTES = 1024 * 1024;
 const WANDBOX_ENDPOINT = 'https://wandbox.org/api/compile.json';
+const GODBOLT_BASE = 'https://godbolt.org/api/compiler';
 
 const activeSessions = new Map<string, LocalTerminalSession>();
 
@@ -334,6 +335,124 @@ function classifyExit(
   return '';
 }
 
+interface GodboltLine {
+  text: string;
+}
+
+interface GodboltResponse {
+  code?: number;
+  didExecute?: boolean;
+  stdout?: GodboltLine[];
+  stderr?: GodboltLine[];
+  buildResult?: {
+    code?: number;
+    timedOut?: boolean;
+    stdout?: GodboltLine[];
+    stderr?: GodboltLine[];
+    execTime?: number;
+  };
+}
+
+function stripAnsi(text: string): string {
+  return text.replace(/\x1b\[[0-9;]*m/g, '');
+}
+
+async function callGodbolt(
+  language: Language,
+  preparedCode: string,
+  stdin: string,
+  displayFilename: string,
+  signal?: AbortSignal
+) {
+  const compilerId = language === 'c' ? 'cg132' : 'g132';
+  const baseFlags = language === 'c' ? C_BASE_FLAGS : CPP_BASE_FLAGS;
+  const extraFlags =
+    language === 'c'
+      ? ['-fno-diagnostics-color', '-include', 'unbuf_init.h', '-I.', '-lm']
+      : ['-fno-diagnostics-color', '-include', 'unbuf_init.h', '-I.', '-pthread'];
+
+  const files = Object.entries(COMPAT_HEADERS).map(([filename, contents]) => ({
+    filename,
+    contents,
+  }));
+
+  const startTime = performance.now();
+  const response = await fetch(`${GODBOLT_BASE}/${compilerId}/compile`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    },
+    body: JSON.stringify({
+      source: preparedCode,
+      files,
+      options: {
+        userArguments: [...baseFlags, ...extraFlags].join(' '),
+        executeParameters: { args: '', stdin },
+        compilerOptions: { executorRequest: true },
+      },
+    }),
+    signal,
+  });
+
+  if (!response.ok) {
+    throw new Error(`Godbolt compiler returned HTTP ${response.status}`);
+  }
+
+  const data = (await response.json()) as GodboltResponse;
+  const executionTimeMs = Math.max(
+    1,
+    Math.round(performance.now() - startTime)
+  );
+
+  const buildCode = data.buildResult?.code ?? 0;
+  const buildMsgs = (data.buildResult?.stderr ?? [])
+    .map((l) => stripAnsi(l.text))
+    .join('\n')
+    .replace(/<source>/g, displayFilename);
+
+  const hasCompilerFailure = buildCode !== 0 || data.didExecute === false;
+  if (hasCompilerFailure) {
+    return {
+      isInfraTransient: false,
+      hasCompilerFailure: true,
+      compilerMsg: buildMsgs || 'Compilation failed.',
+      stdout: '',
+      stderr: '',
+      exitNum: buildCode || 1,
+      signalStr: '',
+      runtimeError: '',
+      executionTimeMs: null,
+    };
+  }
+
+  const stdout = (data.stdout ?? []).map((l) => l.text).join('\n');
+  const stderr = (data.stderr ?? []).map((l) => l.text).join('\n');
+  const exitNum = typeof data.code === 'number' ? data.code : 0;
+
+  let runtimeError = '';
+  if (data.buildResult?.timedOut) {
+    runtimeError = 'Time Limit Exceeded: Program terminated.';
+  } else if (SIGNAL_EXIT_MAP[exitNum]) {
+    const mapped = SIGNAL_EXIT_MAP[exitNum];
+    runtimeError = `Runtime Error: ${mapped.label} (${mapped.signal})`;
+  } else if (/Program terminated with signal/i.test(stderr)) {
+    runtimeError = `Runtime Error: ${stderr.trim()}`;
+  }
+
+  return {
+    isInfraTransient: false,
+    hasCompilerFailure: false,
+    compilerMsg: buildMsgs,
+    stdout,
+    stderr,
+    exitNum,
+    signalStr: '',
+    runtimeError,
+    executionTimeMs,
+  };
+}
+
 async function callWandboxOnce(
   language: Language,
   preparedCode: string,
@@ -391,6 +510,7 @@ async function callWandboxOnce(
   const signalStr = typeof data.signal === 'string' ? data.signal.trim() : '';
 
   const isInfraTransient =
+    (exitNum === 126 && !stdout) ||
     /OCI runtime error|crun:|Resource temporarily unavailable|catatonit/i.test(
       `${compilerMsg}\n${stderr}`
     );
@@ -442,27 +562,33 @@ async function callWandbox(
   displayFilename: string,
   signal?: AbortSignal
 ) {
-  let lastResult = await callWandboxOnce(
-    language,
-    preparedCode,
-    stdin,
-    displayFilename,
-    signal
-  );
+  // Try Wandbox with an 8s budget; if unavailable or overloaded (crun/126), fail over to Godbolt.
+  const wbController = new AbortController();
+  const wbTimer = setTimeout(() => wbController.abort(), 8000);
+  const onParentAbort = () => wbController.abort();
+  signal?.addEventListener('abort', onParentAbort, { once: true });
 
-  for (let attempt = 0; attempt < 2 && lastResult.isInfraTransient; attempt++) {
-    if (signal?.aborted) break;
-    await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
-    lastResult = await callWandboxOnce(
+  try {
+    const wbResult = await callWandboxOnce(
       language,
       preparedCode,
       stdin,
       displayFilename,
-      signal
+      wbController.signal
     );
+    if (!wbResult.isInfraTransient) {
+      return wbResult;
+    }
+  } catch (err) {
+    if (signal?.aborted) {
+      throw err;
+    }
+  } finally {
+    clearTimeout(wbTimer);
+    signal?.removeEventListener('abort', onParentAbort);
   }
 
-  return lastResult;
+  return callGodbolt(language, preparedCode, stdin, displayFilename, signal);
 }
 
 function getGeminiClient(): GoogleGenAI | null {
