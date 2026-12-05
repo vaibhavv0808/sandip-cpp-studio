@@ -8,6 +8,7 @@ import {
   codeRequiresInput,
   extractFirstPrompt,
 } from './utils/inputAnalysis.ts';
+import { compileDirectInBrowser } from './utils/cloudCompiler.ts';
 
 type Language = 'c' | 'cpp';
 type AiMode = 'error_doctor' | 'xray_trace' | 'old_modern' | 'boss_challenge';
@@ -86,7 +87,12 @@ function loadInitialStats(): { xp: number; streak: number } {
 }
 
 async function fetchCompileWithRetry(
-  payload: Record<string, unknown>,
+  payload: {
+    language: Language;
+    code: string;
+    stdin?: string;
+    checkOnly?: boolean;
+  },
   onWaking: () => void,
   signal?: AbortSignal
 ): Promise<CompileApiResponse> {
@@ -112,6 +118,10 @@ async function fetchCompileWithRetry(
   let res: Response;
   try {
     res = await attempt();
+    if (res.status === 404 || res.status === 405) {
+      // Static host (e.g., Vercel) without Express backend -> run directly in browser
+      return await compileDirectInBrowser(payload, signal);
+    }
     if (res.status === 502 || res.status === 503) {
       throw new Error(`HTTP_${res.status}`);
     }
@@ -124,11 +134,21 @@ async function fetchCompileWithRetry(
     if (signal?.aborted) {
       throw new DOMException('Aborted', 'AbortError');
     }
-    res = await attempt();
+    try {
+      res = await attempt();
+      if (res.status === 404 || res.status === 405) {
+        return await compileDirectInBrowser(payload, signal);
+      }
+    } catch (retryErr) {
+      if (signal?.aborted) {
+        throw retryErr;
+      }
+      return await compileDirectInBrowser(payload, signal);
+    }
   }
 
   if (!res.ok && res.status >= 500) {
-    throw new Error(`Server returned HTTP ${res.status}`);
+    return await compileDirectInBrowser(payload, signal);
   }
 
   return (await res.json()) as CompileApiResponse;
