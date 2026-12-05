@@ -334,7 +334,7 @@ function classifyExit(
   return '';
 }
 
-async function callWandbox(
+async function callWandboxOnce(
   language: Language,
   preparedCode: string,
   stdin: string,
@@ -390,6 +390,11 @@ async function callWandbox(
     data.status !== undefined && data.status !== '' ? Number(data.status) : 0;
   const signalStr = typeof data.signal === 'string' ? data.signal.trim() : '';
 
+  const isInfraTransient =
+    /OCI runtime error|crun:|Resource temporarily unavailable|catatonit/i.test(
+      `${compilerMsg}\n${stderr}`
+    );
+
   const hasCompilerFailure =
     Boolean(data.compiler_error && data.compiler_error.trim()) ||
     (!stdout &&
@@ -418,6 +423,7 @@ async function callWandbox(
   }
 
   return {
+    isInfraTransient,
     hasCompilerFailure,
     compilerMsg,
     stdout,
@@ -427,6 +433,36 @@ async function callWandbox(
     runtimeError,
     executionTimeMs,
   };
+}
+
+async function callWandbox(
+  language: Language,
+  preparedCode: string,
+  stdin: string,
+  displayFilename: string,
+  signal?: AbortSignal
+) {
+  let lastResult = await callWandboxOnce(
+    language,
+    preparedCode,
+    stdin,
+    displayFilename,
+    signal
+  );
+
+  for (let attempt = 0; attempt < 2 && lastResult.isInfraTransient; attempt++) {
+    if (signal?.aborted) break;
+    await new Promise((r) => setTimeout(r, 800 * (attempt + 1)));
+    lastResult = await callWandboxOnce(
+      language,
+      preparedCode,
+      stdin,
+      displayFilename,
+      signal
+    );
+  }
+
+  return lastResult;
 }
 
 function getGeminiClient(): GoogleGenAI | null {
