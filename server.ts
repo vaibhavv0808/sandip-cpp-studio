@@ -396,7 +396,7 @@ async function callWandbox(
       !stderr &&
       !signalStr &&
       exitNum !== 0 &&
-      Boolean(compilerMsg.trim()));
+      /\berror:|fatal error:|undefined reference|ld returned/i.test(compilerMsg));
 
   let runtimeError = '';
   if (!hasCompilerFailure) {
@@ -557,8 +557,8 @@ app.post('/api/terminal/start', async (req: Request, res: Response) => {
     const spawnArgs =
       process.platform !== 'win32'
         ? useScript
-          ? ['-qefc', `ulimit -u 32 -v 524288 && stty -echo; exec '${outFile}'`, '/dev/null']
-          : ['-c', 'ulimit -u 32 -v 524288 && exec "$1"', '_', outFile]
+          ? ['-qefc', `ulimit -u 32 -v 524288 2>/dev/null; stty -echo; exec '${outFile}'`, '/dev/null']
+          : ['-c', 'ulimit -u 32 -v 524288 2>/dev/null; exec "$1"', '_', outFile]
         : [];
 
     const sessionId = crypto.randomUUID();
@@ -778,7 +778,7 @@ app.post('/api/compile', async (req: Request, res: Response) => {
 
   if (!resolvedCompiler) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 20000);
+    const timer = setTimeout(() => controller.abort(), 40000);
     try {
       const wandbox = await callWandbox(
         language,
@@ -896,7 +896,7 @@ app.post('/api/compile', async (req: Request, res: Response) => {
     const execCmd = process.platform !== 'win32' ? '/bin/sh' : outFile;
     const execArgs =
       process.platform !== 'win32'
-        ? ['-c', 'ulimit -u 32 -v 524288 && exec "$1"', '_', outFile]
+        ? ['-c', 'ulimit -u 32 -v 524288 2>/dev/null; exec "$1"', '_', outFile]
         : [];
     const child = spawn(execCmd, execArgs, {
       stdio: [inFd, 'pipe', 'pipe'],

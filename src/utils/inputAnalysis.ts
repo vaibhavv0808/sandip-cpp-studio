@@ -26,12 +26,14 @@ function stripCommentsOnly(rawCode: string): string {
 }
 
 function unescapeCString(raw: string): string {
-  return raw
-    .replace(/\\n/g, '\n')
-    .replace(/\\t/g, '\t')
-    .replace(/\\r/g, '\r')
-    .replace(/\\"/g, '"')
-    .replace(/\\\\/g, '\\');
+  const escapes: Record<string, string> = {
+    n: '\n',
+    t: '\t',
+    r: '\r',
+    '"': '"',
+    '\\': '\\',
+  };
+  return raw.replace(/\\([ntr"\\])/g, (_, ch: string) => escapes[ch] ?? ch);
 }
 
 export function codeRequiresInput(rawCode: string): boolean {

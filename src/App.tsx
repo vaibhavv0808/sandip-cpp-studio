@@ -92,7 +92,7 @@ async function fetchCompileWithRetry(
 ): Promise<CompileApiResponse> {
   const attempt = async (): Promise<Response> => {
     const reqController = new AbortController();
-    const timeoutId = setTimeout(() => reqController.abort(), 35000);
+    const timeoutId = setTimeout(() => reqController.abort(), 45000);
     const onParentAbort = () => reqController.abort();
     signal?.addEventListener('abort', onParentAbort, { once: true });
 
@@ -121,6 +121,9 @@ async function fetchCompileWithRetry(
     }
     onWaking();
     await new Promise((r) => setTimeout(r, 1500));
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
+    }
     res = await attempt();
   }
 

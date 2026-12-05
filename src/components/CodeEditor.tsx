@@ -613,9 +613,12 @@ const CodeEditor = forwardRef<CodeEditorHandle, CodeEditorProps>(
                   if (!view) return;
                   const code = language === 'c' ? s.c : s.cpp;
                   const { from, to } = view.state.selection.main;
+                  const cursorOffset = code.endsWith('\n}')
+                    ? code.length - 2
+                    : code.length;
                   view.dispatch({
                     changes: { from, to, insert: code },
-                    selection: { anchor: from + code.length },
+                    selection: { anchor: from + cursorOffset },
                   });
                   view.focus();
                 }}
